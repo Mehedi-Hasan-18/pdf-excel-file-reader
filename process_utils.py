@@ -1,13 +1,16 @@
 """
 Turns raw PDF/Excel bytes into searchable chunks, embeds them, and
-stores them in a local (in-memory, per-session) Chroma collection.
+keeps them in a simple in-memory list for similarity search.
+
+No external vector database needed -- for a few hundred files this is
+plenty fast, and it avoids deployment issues some hosts have with
+sqlite-based vector DBs.
 """
 
 import io
-import uuid
+import numpy as np
 import pdfplumber
 import pandas as pd
-import chromadb
 from sentence_transformers import SentenceTransformer
 
 CHUNK_SIZE = 1000  # characters per chunk
@@ -21,7 +24,6 @@ def extract_text_from_pdf(file_bytes: bytes) -> str:
             page_text = page.extract_text() or ""
             text_parts.append(f"[Page {page_num}]\n{page_text}")
 
-            # Also pull tables as readable text
             for table in page.extract_tables():
                 rows = ["\t".join(str(cell) if cell else "" for cell in row) for row in table]
                 text_parts.append("[Table]\n" + "\n".join(rows))
@@ -52,38 +54,42 @@ def chunk_text(text: str, source_name: str):
 
 
 class VectorStore:
-    """Thin wrapper around an in-memory Chroma collection + local embedder."""
+    """
+    Minimal in-memory vector store.
+
+    Holds every chunk's embedding in a numpy matrix and finds the closest
+    matches to a query with cosine similarity. No database, no server --
+    just an array, which is why there's nothing to misconfigure.
+    """
 
     def __init__(self):
         self.embedder = SentenceTransformer("all-MiniLM-L6-v2")
-        self.client = chromadb.Client()
-        self.collection = self.client.get_or_create_collection("drive_docs")
+        self.chunks: list[dict] = []       # [{"text": ..., "source": ...}, ...]
+        self.embeddings: np.ndarray | None = None  # shape: (n_chunks, dim), L2-normalized
 
     def add_documents(self, chunks: list[dict]):
         if not chunks:
             return
         texts = [c["text"] for c in chunks]
-        embeddings = self.embedder.encode(texts).tolist()
-        ids = [str(uuid.uuid4()) for _ in chunks]
-        metadatas = [{"source": c["source"]} for c in chunks]
+        new_embeddings = self.embedder.encode(texts, normalize_embeddings=True)
 
-        self.collection.add(
-            ids=ids,
-            embeddings=embeddings,
-            documents=texts,
-            metadatas=metadatas,
-        )
+        self.chunks.extend(chunks)
+        if self.embeddings is None:
+            self.embeddings = new_embeddings
+        else:
+            self.embeddings = np.vstack([self.embeddings, new_embeddings])
 
     def query(self, question: str, n_results: int = 6):
-        query_embedding = self.embedder.encode([question]).tolist()
-        results = self.collection.query(
-            query_embeddings=query_embedding,
-            n_results=n_results,
-        )
-        matches = []
-        for doc, meta in zip(results["documents"][0], results["metadatas"][0]):
-            matches.append({"text": doc, "source": meta["source"]})
-        return matches
+        if self.is_empty():
+            return []
+
+        query_embedding = self.embedder.encode([question], normalize_embeddings=True)[0]
+
+        # Cosine similarity == dot product, since embeddings are normalized
+        scores = self.embeddings @ query_embedding
+        top_indices = np.argsort(scores)[::-1][:n_results]
+
+        return [self.chunks[i] for i in top_indices]
 
     def is_empty(self) -> bool:
-        return self.collection.count() == 0
+        return self.embeddings is None or len(self.chunks) == 0
