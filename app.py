@@ -1,5 +1,5 @@
+import requests
 import streamlit as st
-import google.generativeai as genai
 
 from drive_utils import (
     get_drive_service,
@@ -19,8 +19,26 @@ st.set_page_config(page_title="My Drive AI Assistant", page_icon="📚")
 st.title("📚 My Drive AI Assistant")
 st.caption("Ask questions about the PDFs and Excel files in your Google Drive folder.")
 
-genai.configure(api_key=st.secrets["GEMINI_API_KEY"])
-model = genai.GenerativeModel("gemini-2.0-flash")
+OPENROUTER_API_KEY = st.secrets["OPENROUTER_API_KEY"]
+OPENROUTER_MODEL = st.secrets.get("OPENROUTER_MODEL", "openai/gpt-4o-mini")
+
+
+def ask_openrouter(prompt: str) -> str:
+    response = requests.post(
+        url="https://openrouter.ai/api/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": OPENROUTER_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+        },
+        timeout=60,
+    )
+    response.raise_for_status()
+    data = response.json()
+    return data["choices"][0]["message"]["content"]
 
 # ---- Session state ----
 if "vector_store" not in st.session_state:
@@ -116,8 +134,7 @@ Question: {question}
 
 Give a clear, direct answer. Mention which file(s) the info came from."""
 
-                response = model.generate_content(prompt)
-                answer = response.text
+                answer = ask_openrouter(prompt)
 
             st.markdown(answer)
             with st.expander("Sources used"):
